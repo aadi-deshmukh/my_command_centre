@@ -250,6 +250,23 @@
     .sortable-chosen {
       cursor: grabbing !important;
     }
+    .directive-card.drag-outside-group {
+      opacity: 0.32 !important;
+      filter: saturate(0.45);
+      transition: opacity 0.18s ease, filter 0.18s ease;
+    }
+    .directive-card.drag-inside-group {
+      border-color: var(--border-hover);
+    }
+    @keyframes dragBoundaryBump {
+      0%, 100% { transform: translateX(0); }
+      30% { transform: translateX(-3px); }
+      70% { transform: translateX(3px); }
+    }
+    .directive-card.drag-boundary-bump {
+      animation: dragBoundaryBump 0.16s cubic-bezier(0.36, 0.07, 0.19, 0.97);
+      border-color: rgba(244, 63, 94, 0.45) !important;
+    }
 
     /* Micro-scroll */
     ::-webkit-scrollbar { width: 4px; height: 4px; }
@@ -391,7 +408,13 @@
 
         <div class="flex items-center gap-2.5">
           <!-- Step 4 in Tab Order: Date -->
-          <input id="taskDue" type="date" tabindex="4" class="input-clean rounded-xl px-3 py-1.5 text-xs text-zinc-600 dark:text-zinc-400">
+          <div class="flex items-center gap-1.5">
+            <input id="taskDue" type="date" tabindex="4" class="input-clean rounded-xl px-3 py-1.5 text-xs text-zinc-600 dark:text-zinc-400">
+            <button id="clearTaskDueBtn" type="button" onclick="clearCreateDeadline()" tabindex="-1" title="Clear deadline" aria-label="Clear deadline"
+                    class="px-2.5 py-1.5 rounded-xl border input-clean text-[11px] font-mono text-zinc-400 hover:text-rose-500 transition">
+              ✕ Clear
+            </button>
+          </div>
           <!-- Step 5 in Tab Order: Details -->
           <input id="taskDetails" type="text" tabindex="5" placeholder="Execution criteria, links, context notes..." 
                  class="flex-1 input-clean rounded-xl px-3 py-1.5 text-xs placeholder-zinc-400">
@@ -400,12 +423,24 @@
             Commit
           </button>
         </div>
+        <div id="createTaskErrors" class="hidden text-[11px] font-mono text-rose-600 dark:text-rose-400 px-1 pt-0.5 space-y-0.5" role="alert"></div>
       </div>
 
       <!-- Action Deck Control Header -->
-      <div class="flex items-center justify-between text-xs px-1 text-zinc-400 font-mono">
-        <span class="text-[11px] tracking-wider uppercase font-semibold text-zinc-500 dark:text-zinc-400">Directives</span>
-        <span id="activeCountBadge" class="text-[11px] text-zinc-400 font-medium"></span>
+      <div class="flex flex-wrap items-center justify-between gap-2 text-xs px-1 text-zinc-400 font-mono">
+        <div class="flex items-center gap-2.5 flex-wrap">
+          <span class="text-[11px] tracking-wider uppercase font-semibold text-zinc-500 dark:text-zinc-400">Directives</span>
+          <div id="deadlineFilterBar" class="flex items-center gap-1 flex-wrap" role="group" aria-label="Deadline filter">
+            <button type="button" data-filter="all" onclick="setDeadlineFilter('all')" tabindex="-1" class="px-2 py-0.5 rounded-md text-[10px] font-mono transition">All</button>
+            <button type="button" data-filter="overdue" onclick="setDeadlineFilter('overdue')" tabindex="-1" class="px-2 py-0.5 rounded-md text-[10px] font-mono transition">Overdue</button>
+            <button type="button" data-filter="today" onclick="setDeadlineFilter('today')" tabindex="-1" class="px-2 py-0.5 rounded-md text-[10px] font-mono transition">Today</button>
+            <button type="button" data-filter="tomorrow" onclick="setDeadlineFilter('tomorrow')" tabindex="-1" class="px-2 py-0.5 rounded-md text-[10px] font-mono transition">Tomorrow</button>
+            <button type="button" data-filter="next7" onclick="setDeadlineFilter('next7')" tabindex="-1" class="px-2 py-0.5 rounded-md text-[10px] font-mono transition">Next 7 days</button>
+            <button type="button" data-filter="next30" onclick="setDeadlineFilter('next30')" tabindex="-1" class="px-2 py-0.5 rounded-md text-[10px] font-mono transition">Next 30 days</button>
+            <button type="button" data-filter="undated" onclick="setDeadlineFilter('undated')" tabindex="-1" class="px-2 py-0.5 rounded-md text-[10px] font-mono transition">No deadline</button>
+          </div>
+        </div>
+        <span id="activeCountBadge" class="text-[11px] text-zinc-400 font-medium shrink-0"></span>
       </div>
 
       <!-- Directives Stream -->
@@ -488,7 +523,13 @@
         </div>
 
         <div>
-          <label class="text-[11px] font-mono uppercase tracking-wider text-zinc-400 block mb-1">Due Date</label>
+          <div class="flex items-center justify-between mb-1">
+            <label for="editDue" class="text-[11px] font-mono uppercase tracking-wider text-zinc-400">Due Date</label>
+            <button id="clearEditDueBtn" type="button" onclick="clearEditDeadline()" title="Clear deadline" aria-label="Clear deadline"
+                    class="text-[11px] font-mono text-zinc-400 hover:text-rose-500 transition cursor-pointer">
+              ✕ Clear deadline
+            </button>
+          </div>
           <input id="editDue" type="date" class="w-full input-clean rounded-xl px-3 py-2 text-xs text-zinc-600 dark:text-zinc-400">
         </div>
 
@@ -567,6 +608,8 @@
     let categories = [];
     let sortableInstance = null;
     let scratchpadExpanded = true;
+    let activeDeadlineFilter = 'all';
+    let currentLocalDayKey = null;
 
     // Track keyboard active indices in popovers
     let categoryActiveIdx = -1;
@@ -576,15 +619,132 @@
     let priorityTypeBuffer = "";
     let priorityTypeTimer = null;
 
+    // Local Calendar Date Parsing & Deadline Helpers
+    function getLocalDateKey(d = new Date()) {
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+
+    function parseLocalIsoDate(dueDateStr) {
+      if (!dueDateStr || typeof dueDateStr !== 'string') return null;
+      const trimmed = dueDateStr.trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return null;
+      const [year, month, day] = trimmed.split('-').map(Number);
+      const dt = new Date(year, month - 1, day);
+      if (isNaN(dt.getTime()) || dt.getFullYear() !== year || dt.getMonth() !== month - 1 || dt.getDate() !== day) {
+        return null;
+      }
+      return dt;
+    }
+
+    function getLocalDayDiff(targetDate, refDate = new Date()) {
+      const targetUtc = Date.UTC(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate());
+      const refUtc = Date.UTC(refDate.getFullYear(), refDate.getMonth(), refDate.getDate());
+      return Math.round((targetUtc - refUtc) / 86400000);
+    }
+
+    function formatDeadlineDate(dateObj, refDate = new Date()) {
+      const opts = { day: 'numeric', month: 'short' };
+      if (dateObj.getFullYear() !== refDate.getFullYear()) {
+        opts.year = 'numeric';
+      }
+      return dateObj.toLocaleDateString('en-GB', opts);
+    }
+
+    function buildDeadlineChipHtml(task, isDone, refDate = new Date()) {
+      const dueLocal = parseLocalIsoDate(task.due_date);
+      if (!dueLocal) return '';
+
+      const formattedDate = formatDeadlineDate(dueLocal, refDate);
+      if (isDone) {
+        return `
+          <span class="text-[10px] font-mono px-2 py-0.5 rounded-md border text-zinc-500 font-medium" style="background-color: var(--bg-subtle); border-color: var(--border-color);">
+            🗓 ${formattedDate}
+          </span>`;
+      }
+
+      const diffDays = getLocalDayDiff(dueLocal, refDate);
+      if (diffDays < 0) {
+        return `
+          <span class="text-[10px] font-mono px-2 py-0.5 rounded-md border text-rose-600 dark:text-rose-400 font-medium" style="background-color: rgba(244, 63, 94, 0.08); border-color: rgba(244, 63, 94, 0.25);">
+            🗓 ${formattedDate} · ${Math.abs(diffDays)}d overdue
+          </span>`;
+      }
+      if (diffDays === 0) {
+        return `
+          <span class="text-[10px] font-mono px-2 py-0.5 rounded-md border text-amber-600 dark:text-amber-400 font-medium" style="background-color: rgba(245, 158, 11, 0.08); border-color: rgba(245, 158, 11, 0.28);">
+            🗓 Today · ${formattedDate}
+          </span>`;
+      }
+      if (diffDays === 1) {
+        return `
+          <span class="text-[10px] font-mono px-2 py-0.5 rounded-md border text-zinc-700 dark:text-zinc-200 font-medium" style="background-color: var(--bg-subtle); border-color: var(--border-hover);">
+            🗓 Tomorrow · ${formattedDate}
+          </span>`;
+      }
+      if (diffDays <= 30) {
+        return `
+          <span class="text-[10px] font-mono px-2 py-0.5 rounded-md border text-zinc-500 dark:text-zinc-400 font-medium" style="background-color: var(--bg-subtle); border-color: var(--border-color);">
+            🗓 ${formattedDate} · In ${diffDays}d
+          </span>`;
+      }
+      return `
+        <span class="text-[10px] font-mono px-2 py-0.5 rounded-md border text-zinc-400 dark:text-zinc-500 font-medium" style="background-color: var(--bg-subtle); border-color: var(--border-color);">
+          🗓 ${formattedDate}
+        </span>`;
+    }
+
+    function matchesDeadlineFilter(task, filterKey = activeDeadlineFilter, refDate = new Date()) {
+      if (filterKey === 'all') return true;
+      if (task.status === 'completed') return false;
+      const dueLocal = parseLocalIsoDate(task.due_date);
+      if (filterKey === 'undated') return dueLocal === null;
+      if (dueLocal === null) return false;
+
+      const diffDays = getLocalDayDiff(dueLocal, refDate);
+      switch (filterKey) {
+        case 'overdue': return diffDays < 0;
+        case 'today': return diffDays === 0;
+        case 'tomorrow': return diffDays === 1;
+        case 'next7': return diffDays >= 0 && diffDays <= 7;
+        case 'next30': return diffDays >= 0 && diffDays <= 30;
+        default: return true;
+      }
+    }
+
+    function updateFilterBarUI() {
+      const buttons = document.querySelectorAll('#deadlineFilterBar button[data-filter]');
+      buttons.forEach(btn => {
+        const isActive = btn.dataset.filter === activeDeadlineFilter;
+        btn.className = isActive
+          ? 'px-2 py-0.5 rounded-md text-[10px] font-mono transition bg-zinc-900 text-white dark:bg-white dark:text-zinc-950 font-semibold shadow-2xs'
+          : 'px-2 py-0.5 rounded-md text-[10px] font-mono transition text-zinc-500 dark:text-zinc-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100';
+      });
+    }
+
+    function setDeadlineFilter(filterKey) {
+      activeDeadlineFilter = filterKey;
+      updateFilterBarUI();
+      renderTasks();
+    }
+
     // Live Clock
     function updateClock() {
       const now = new Date();
       document.getElementById('clock').innerText = now.toLocaleString('en-GB', { 
         weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
       });
+
+      const todayKey = getLocalDateKey(now);
+      if (currentLocalDayKey === null) {
+        currentLocalDayKey = todayKey;
+      } else if (todayKey !== currentLocalDayKey) {
+        currentLocalDayKey = todayKey;
+        renderTasks();
+      }
     }
     setInterval(updateClock, 1000);
     updateClock();
+    updateFilterBarUI();
 
     // Theme Management
     function isDarkTheme() {
@@ -699,14 +859,52 @@
       priorityActiveIdx = -1;
     }
 
+    function renderCreateTaskValidation(errors = [], missingCat = false, missingPri = false) {
+      const catBtnEl = document.getElementById('categoryDropdownBtn');
+      const priBtnEl = document.getElementById('priorityDropdownBtn');
+      const errorBox = document.getElementById('createTaskErrors');
+
+      if (catBtnEl) {
+        catBtnEl.classList.toggle('!border-rose-500', Boolean(missingCat));
+        catBtnEl.style.borderColor = missingCat ? '#f43f5e' : '';
+      }
+      if (priBtnEl) {
+        priBtnEl.classList.toggle('!border-rose-500', Boolean(missingPri));
+        priBtnEl.style.borderColor = missingPri ? '#f43f5e' : '';
+      }
+
+      if (errorBox) {
+        if (errors.length === 0) {
+          errorBox.classList.add('hidden');
+          errorBox.innerHTML = '';
+        } else {
+          errorBox.classList.remove('hidden');
+          errorBox.innerHTML = errors.map(msg => `<div>• ${escapeHtml(msg)}</div>`).join('');
+        }
+      }
+    }
+
+    function syncCreateTaskValidationIfShown() {
+      const errorBox = document.getElementById('createTaskErrors');
+      if (!errorBox || errorBox.classList.contains('hidden')) return;
+      const missingCat = !document.getElementById('taskCategorySelect').value.trim();
+      const missingPri = !document.getElementById('taskPriority').value.trim();
+      const errors = [];
+      if (missingCat) errors.push('Please choose a category.');
+      if (missingPri) errors.push('Please choose a priority.');
+      renderCreateTaskValidation(errors, missingCat, missingPri);
+    }
+
     function selectPriority(val) {
-      const cfg = priorityConfig[val] || priorityConfig.amber;
+      const cfg = priorityConfig[val];
+      if (!cfg) return;
       document.getElementById('taskPriority').value = val;
       const textElem = document.getElementById('selectedPriorityText');
       textElem.innerText = cfg.label;
       textElem.className = 'font-semibold text-zinc-900 dark:text-zinc-100';
       document.getElementById('selectedPriorityDot').style.backgroundColor = cfg.color;
       togglePriorityMenu(false);
+      syncCreateTaskValidationIfShown();
     }
 
     function resetPriorityPicker() {
@@ -716,6 +914,11 @@
       textElem.className = 'font-medium text-zinc-500 dark:text-zinc-400';
       document.getElementById('selectedPriorityDot').style.backgroundColor = '';
       document.getElementById('selectedPriorityDot').className = 'w-2.5 h-2.5 rounded-full bg-zinc-400 dark:bg-zinc-600 shadow-2xs';
+      const priBtnEl = document.getElementById('priorityDropdownBtn');
+      if (priBtnEl) {
+        priBtnEl.classList.remove('!border-rose-500');
+        priBtnEl.style.borderColor = '';
+      }
     }
 
     // Dedicated key mapping for instant one-key priority selection
@@ -835,6 +1038,7 @@
       textElem.className = 'truncate font-semibold text-zinc-900 dark:text-zinc-100';
       document.getElementById('selectedCatDot').style.backgroundColor = color;
       toggleCategoryMenu(false);
+      syncCreateTaskValidationIfShown();
     }
 
     function resetCategoryPicker() {
@@ -844,6 +1048,11 @@
       textElem.className = 'truncate font-medium text-zinc-500 dark:text-zinc-400';
       document.getElementById('selectedCatDot').style.backgroundColor = '';
       document.getElementById('selectedCatDot').className = 'w-2.5 h-2.5 rounded-full bg-zinc-400 dark:bg-zinc-600 shadow-2xs';
+      const catBtnEl = document.getElementById('categoryDropdownBtn');
+      if (catBtnEl) {
+        catBtnEl.classList.remove('!border-rose-500');
+        catBtnEl.style.borderColor = '';
+      }
     }
 
     // Category Button Keyboard Listener
@@ -995,20 +1204,148 @@
     function closeCategoryModal() { document.getElementById('catModal').classList.add('hidden'); }
 
     // Directives
+    function getTaskGroupKey(task) {
+      if (!task || task.status === 'completed') return 'completed';
+      const rawP = typeof task.priority === 'string' ? task.priority.trim().toLowerCase() : 'amber';
+      const normPriority = (rawP === 'red' || rawP === 'amber' || rawP === 'green') ? rawP : 'amber';
+      const dueLocal = parseLocalIsoDate(task.due_date);
+      const normDue = dueLocal ? getLocalDateKey(dueLocal) : 'undated';
+      return `active:${normDue}:${normPriority}`;
+    }
+
     async function loadTasks() {
       const res = await fetch('/api/tasks');
       tasks = await res.json();
       renderTasks();
     }
 
+    const URGENCY_SECTIONS = [
+      { key: 'overdue', label: 'Overdue', textClass: 'text-rose-600 dark:text-rose-400', dotClass: 'bg-rose-500', lineStyle: 'background-color: rgba(244, 63, 94, 0.22);' },
+      { key: 'today', label: 'Due today', textClass: 'text-amber-600 dark:text-amber-400', dotClass: 'bg-amber-500', lineStyle: 'background-color: rgba(245, 158, 11, 0.25);' },
+      { key: 'tomorrow', label: 'Due tomorrow', textClass: 'text-zinc-700 dark:text-zinc-200', dotClass: 'bg-zinc-400 dark:bg-zinc-500', lineStyle: 'background-color: var(--border-hover);' },
+      { key: 'upcoming', label: 'Upcoming', textClass: 'text-zinc-500 dark:text-zinc-400', dotClass: 'bg-zinc-300 dark:bg-zinc-600', lineStyle: 'background-color: var(--border-color);' }
+    ];
+
+    function getTaskUrgencySection(task, refDate = new Date()) {
+      if (!task || task.status === 'completed') return 'completed';
+      const dueLocal = parseLocalIsoDate(task.due_date);
+      if (!dueLocal) return 'upcoming';
+      const diffDays = getLocalDayDiff(dueLocal, refDate);
+      if (diffDays < 0) return 'overdue';
+      if (diffDays === 0) return 'today';
+      if (diffDays === 1) return 'tomorrow';
+      return 'upcoming';
+    }
+
+    function createUrgencySectionHeader(sec, count) {
+      const header = document.createElement('div');
+      header.dataset.sectionHeader = 'true';
+      header.dataset.urgencySection = sec.key;
+      header.className = 'urgency-section-header flex items-center gap-2 pt-2 pb-1 px-1 select-none';
+      header.innerHTML = `
+        <span class="w-1.5 h-1.5 rounded-full ${sec.dotClass}"></span>
+        <span class="text-[10px] font-mono font-semibold uppercase tracking-wider ${sec.textClass}">${sec.label}</span>
+        <span class="text-[10px] font-mono text-zinc-400">${count}</span>
+        <div class="flex-1 h-px" style="${sec.lineStyle}"></div>
+      `;
+      return header;
+    }
+
+    function buildDirectiveCardElement(t, dark, now) {
+      const isDone = t.status === 'completed';
+      const taskCatName = (t.category || 'General').trim();
+      const catObj = categories.find(c => c.name && c.name.toLowerCase() === taskCatName.toLowerCase()) || { color: '#6366f1' };
+
+      const safeTextColor = getContrastSafeColor(catObj.color, dark);
+
+      const priorityAccent = {
+        red: "#f43f5e",
+        amber: "#f59e0b",
+        green: "#10b981"
+      }[t.priority] || "#71717a";
+
+      const dateHtml = buildDeadlineChipHtml(t, isDone, now);
+
+      let detailsHtml = '';
+      if (t.details) {
+        const formatted = formatTaskDetailsHtml(t.details);
+        detailsHtml = `<p class="text-xs text-zinc-500 mt-1 font-sans leading-relaxed whitespace-pre-line ${isDone ? 'line-through opacity-40' : ''}">${formatted}</p>`;
+      }
+
+      const div = document.createElement('div');
+      div.dataset.id = t.id;
+      div.dataset.completed = isDone ? 'true' : 'false';
+      div.dataset.group = getTaskGroupKey(t);
+
+      div.style.setProperty('--card-glow-left', `${catObj.color}24`);
+      div.style.setProperty('--card-glow-right', `${catObj.color}35`);
+
+      div.className = `directive-card group p-3.5 rounded-xl flex items-start justify-between gap-3 ${isDone ? 'opacity-40' : ''}`;
+
+      const dragHandleHtml = isDone
+        ? '<span class="text-zinc-200 dark:text-zinc-800 cursor-default text-xs mt-0.5 select-none font-mono opacity-40" aria-hidden="true">⋮⋮</span>'
+        : '<span class="drag-handle text-zinc-300 dark:text-zinc-600 hover:text-zinc-500 cursor-grab text-xs mt-0.5 select-none font-mono" title="Drag to reorder within group">⋮⋮</span>';
+
+      div.innerHTML = `
+        <!-- Minimalist Priority Vertical Edge Bar -->
+        <div class="absolute left-0 top-3 bottom-3 w-[3px] rounded-r-md" style="background-color: ${priorityAccent};"></div>
+
+        <div class="flex items-start gap-3 flex-1 min-w-0 pl-1.5 z-10">
+          <!-- Drag Handle -->
+          ${dragHandleHtml}
+
+          <!-- Checkbox -->
+          <button onclick="toggleTaskStatus('${t.id}', '${t.status}')" class="mt-0.5 w-4 h-4 rounded border flex items-center justify-center transition"
+                  style="border-color: var(--border-color); ${isDone ? 'background-color: #10b981; border-color: #10b981; color: white;' : ''}" tabindex="-1">
+            ${isDone ? '<span class="text-[9px] font-bold">✓</span>' : ''}
+          </button>
+
+          <!-- Card Content -->
+          <div class="flex-1 min-w-0">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="text-xs font-semibold tracking-tight ${isDone ? 'line-through text-zinc-400' : ''}" style="color: ${isDone ? 'var(--text-muted)' : 'var(--text-main)'};">${escapeHtml(t.title || 'Untitled')}</span>
+              
+              <!-- Readable Contrast-Adjusted Category Badge -->
+              <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-mono font-semibold shadow-2xs" 
+                    style="background-color: ${catObj.color}1c; color: ${safeTextColor}; border: 1px solid ${catObj.color}40;">
+                <span class="w-1.5 h-1.5 rounded-full" style="background-color: ${catObj.color};"></span>
+                ${escapeHtml(taskCatName)}
+              </span>
+
+              ${dateHtml}
+            </div>
+            ${detailsHtml}
+          </div>
+        </div>
+
+        <!-- Quick Action Buttons -->
+        <div class="opacity-0 group-hover:opacity-100 flex items-center space-x-1.5 transition text-xs z-10">
+          <button onclick="openEditModal('${t.id}')" title="Edit Directive" class="p-1 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 transition" tabindex="-1">
+            ✏️
+          </button>
+          <button onclick="deleteTask('${t.id}')" title="Delete Directive" class="p-1 text-zinc-400 hover:text-rose-500 transition" tabindex="-1">
+            ✕
+          </button>
+        </div>
+      `;
+      return div;
+    }
+
     function renderTasks() {
       const container = document.getElementById('taskList');
       container.innerHTML = '';
       const dark = isDarkTheme();
+      const now = new Date();
+
+      updateFilterBarUI();
 
       const pending = tasks.filter(t => t.status !== 'completed');
+      const visibleTasks = tasks.filter(t => matchesDeadlineFilter(t, activeDeadlineFilter, now));
+
       document.getElementById('headerDirectiveCounter').innerText = `${pending.length} ACTIVE DIRECTIVES`;
-      document.getElementById('activeCountBadge').innerText = `${pending.length} Remaining`;
+      document.getElementById('activeCountBadge').innerText = activeDeadlineFilter === 'all'
+        ? `${pending.length} Remaining`
+        : `${visibleTasks.length} of ${pending.length} Remaining`;
 
       if (tasks.length === 0) {
         container.innerHTML = `
@@ -1018,87 +1355,52 @@
         return;
       }
 
-      tasks.forEach(t => {
-        const isDone = t.status === 'completed';
-        const taskCatName = (t.category || 'General').trim();
-        const catObj = categories.find(c => c.name && c.name.toLowerCase() === taskCatName.toLowerCase()) || { color: '#6366f1' };
+      if (visibleTasks.length === 0) {
+        container.innerHTML = `
+          <div class="py-16 text-center text-xs text-zinc-400 border border-dashed rounded-2xl font-mono" style="border-color: var(--border-color);">
+            NO ACTIVE DIRECTIVES MATCH THIS DEADLINE FILTER.
+          </div>`;
+        return;
+      }
 
-        const safeTextColor = getContrastSafeColor(catObj.color, dark);
+      const visibleCompleted = visibleTasks.filter(t => t.status === 'completed');
+      const visibleActive = visibleTasks.filter(t => t.status !== 'completed');
 
-        const priorityAccent = {
-          red: "#f43f5e",
-          amber: "#f59e0b",
-          green: "#10b981"
-        }[t.priority] || "#71717a";
+      visibleCompleted.forEach(t => {
+        container.appendChild(buildDirectiveCardElement(t, dark, now));
+      });
 
-        let dateHtml = '';
-        if (t.due_date) {
-          dateHtml = `
-            <span class="text-[10px] font-mono px-2 py-0.5 rounded-md border text-zinc-500 font-medium" style="background-color: var(--bg-subtle); border-color: var(--border-color);">
-              🗓 ${t.due_date}
-            </span>`;
+      URGENCY_SECTIONS.forEach(sec => {
+        const secTasks = visibleActive.filter(t => getTaskUrgencySection(t, now) === sec.key);
+        if (secTasks.length > 0) {
+          container.appendChild(createUrgencySectionHeader(sec, secTasks.length));
+          secTasks.forEach(t => {
+            container.appendChild(buildDirectiveCardElement(t, dark, now));
+          });
         }
-
-        let detailsHtml = '';
-        if (t.details) {
-          const formatted = t.details.replace(/(https?:\/\/[^\s]+)/g, '<a href="$1" target="_blank" class="text-blue-500 hover:underline">$1</a>');
-          detailsHtml = `<p class="text-xs text-zinc-500 mt-1 font-sans leading-relaxed ${isDone ? 'line-through opacity-40' : ''}">${formatted}</p>`;
-        }
-
-        const div = document.createElement('div');
-        div.dataset.id = t.id;
-
-        div.style.setProperty('--card-glow-left', `${catObj.color}24`);
-        div.style.setProperty('--card-glow-right', `${catObj.color}35`);
-
-        div.className = `directive-card group p-3.5 rounded-xl flex items-start justify-between gap-3 ${isDone ? 'opacity-40' : ''}`;
-        
-        div.innerHTML = `
-          <!-- Minimalist Priority Vertical Edge Bar -->
-          <div class="absolute left-0 top-3 bottom-3 w-[3px] rounded-r-md" style="background-color: ${priorityAccent};"></div>
-
-          <div class="flex items-start gap-3 flex-1 min-w-0 pl-1.5 z-10">
-            <!-- Drag Handle -->
-            <span class="drag-handle text-zinc-300 dark:text-zinc-600 hover:text-zinc-500 cursor-grab text-xs mt-0.5 select-none font-mono">⋮⋮</span>
-
-            <!-- Checkbox -->
-            <button onclick="toggleTaskStatus('${t.id}', '${t.status}')" class="mt-0.5 w-4 h-4 rounded border flex items-center justify-center transition"
-                    style="border-color: var(--border-color); ${isDone ? 'background-color: #10b981; border-color: #10b981; color: white;' : ''}" tabindex="-1">
-              ${isDone ? '<span class="text-[9px] font-bold">✓</span>' : ''}
-            </button>
-
-            <!-- Card Content -->
-            <div class="flex-1 min-w-0">
-              <div class="flex items-center gap-2 flex-wrap">
-                <span class="text-xs font-semibold tracking-tight ${isDone ? 'line-through text-zinc-400' : ''}" style="color: ${isDone ? 'var(--text-muted)' : 'var(--text-main)'};">${escapeHtml(t.title || 'Untitled')}</span>
-                
-                <!-- Readable Contrast-Adjusted Category Badge -->
-                <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-mono font-semibold shadow-2xs" 
-                      style="background-color: ${catObj.color}1c; color: ${safeTextColor}; border: 1px solid ${catObj.color}40;">
-                  <span class="w-1.5 h-1.5 rounded-full" style="background-color: ${catObj.color};"></span>
-                  ${escapeHtml(taskCatName)}
-                </span>
-
-                ${dateHtml}
-              </div>
-              ${detailsHtml}
-            </div>
-          </div>
-
-          <!-- Quick Action Buttons -->
-          <div class="opacity-0 group-hover:opacity-100 flex items-center space-x-1.5 transition text-xs z-10">
-            <button onclick="openEditModal('${t.id}')" title="Edit Directive" class="p-1 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 transition" tabindex="-1">
-              ✏️
-            </button>
-            <button onclick="deleteTask('${t.id}')" title="Delete Directive" class="p-1 text-zinc-400 hover:text-rose-500 transition" tabindex="-1">
-              ✕
-            </button>
-          </div>
-        `;
-        container.appendChild(div);
       });
 
       initSortable();
+    }
+
+    function clearDragVisualState(container) {
+      if (!container) return;
+      container.querySelectorAll('.directive-card').forEach(card => {
+        card.classList.remove('drag-outside-group', 'drag-inside-group', 'drag-boundary-bump');
+        if (card._bumpTimer) {
+          clearTimeout(card._bumpTimer);
+          card._bumpTimer = null;
+        }
+      });
+    }
+
+    function triggerBoundaryBump(el) {
+      if (!el || el.classList.contains('drag-boundary-bump')) return;
+      el.classList.add('drag-boundary-bump');
+      el._bumpTimer = setTimeout(() => {
+        el.classList.remove('drag-boundary-bump');
+        el._bumpTimer = null;
+      }, 180);
     }
 
     function initSortable() {
@@ -1106,17 +1408,103 @@
       if (sortableInstance) sortableInstance.destroy();
       sortableInstance = new Sortable(container, {
         handle: '.drag-handle',
-        animation: 160,
+        filter: '[data-completed="true"], [data-section-header="true"]',
+        animation: 150,
         ghostClass: 'sortable-ghost',
-        onEnd: async function () {
-          const ids = Array.from(container.children).map(child => child.dataset.id).filter(Boolean);
-          await fetch('/api/tasks/reorder', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ task_ids: ids })
+        chosenClass: 'sortable-chosen',
+        onStart: function (evt) {
+          clearDragVisualState(container);
+          const activeGroup = evt.item && evt.item.dataset ? evt.item.dataset.group : null;
+          if (!activeGroup || (evt.item.dataset && evt.item.dataset.completed === 'true')) return;
+          container.querySelectorAll('.directive-card').forEach(card => {
+            if (card.dataset && card.dataset.group === activeGroup && card.dataset.completed !== 'true') {
+              card.classList.add('drag-inside-group');
+            } else {
+              card.classList.add('drag-outside-group');
+            }
           });
+        },
+        onMove: function (evt) {
+          const dragged = evt.dragged;
+          const related = evt.related;
+          if (!dragged || !related || !dragged.dataset || !related.dataset) return false;
+          if (related.dataset.sectionHeader === 'true') {
+            triggerBoundaryBump(dragged);
+            return false;
+          }
+          if (
+            dragged.dataset.completed === 'true' ||
+            related.dataset.completed === 'true' ||
+            dragged.dataset.group !== related.dataset.group
+          ) {
+            triggerBoundaryBump(related);
+            triggerBoundaryBump(dragged);
+            return false;
+          }
+          return true;
+        },
+        onEnd: async function (evt) {
+          clearDragVisualState(container);
+          const draggedGroup = evt.item && evt.item.dataset ? evt.item.dataset.group : null;
+          if (!draggedGroup || (evt.item.dataset && evt.item.dataset.completed === 'true')) return;
+
+          const domGroupIds = Array.from(container.children)
+            .filter(child => child.dataset && child.dataset.group === draggedGroup && child.dataset.completed !== 'true')
+            .map(child => child.dataset.id)
+            .filter(Boolean);
+
+          const masterGroupTasks = tasks.filter(t => t.status !== 'completed' && getTaskGroupKey(t) === draggedGroup);
+          const currentGroupIds = masterGroupTasks.map(t => t.id);
+
+          if (domGroupIds.length !== currentGroupIds.length) {
+            await loadTasks();
+            return;
+          }
+
+          if (domGroupIds.every((id, idx) => id === currentGroupIds[idx])) {
+            return;
+          }
+
+          const taskById = new Map(masterGroupTasks.map(t => [t.id, t]));
+          const reorderedGroupTasks = domGroupIds.map(id => taskById.get(id)).filter(Boolean);
+          if (reorderedGroupTasks.length !== masterGroupTasks.length) {
+            await loadTasks();
+            return;
+          }
+
+          let groupIdx = 0;
+          tasks = tasks.map((t, idx) => {
+            const nextTask = (t.status !== 'completed' && getTaskGroupKey(t) === draggedGroup)
+              ? reorderedGroupTasks[groupIdx++]
+              : t;
+            return { ...nextTask, sort_order: idx };
+          });
+
+          try {
+            const res = await fetch('/api/tasks/reorder', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ task_ids: tasks.map(t => t.id) })
+            });
+            if (!res.ok) {
+              await loadTasks();
+            }
+          } catch (err) {
+            console.error('Reorder failed, reloading tasks:', err);
+            await loadTasks();
+          }
         }
       });
+    }
+
+    function clearCreateDeadline() {
+      const el = document.getElementById('taskDue');
+      if (el) el.value = '';
+    }
+
+    function clearEditDeadline() {
+      const el = document.getElementById('editDue');
+      if (el) el.value = '';
     }
 
     async function createTask() {
@@ -1124,19 +1512,21 @@
       const title = input.value.trim();
       if (!title) return;
 
-      let categoryVal = document.getElementById('taskCategorySelect').value;
-      if (!categoryVal && categories.length > 0) {
-        categoryVal = categories[0].name;
-      } else if (!categoryVal) {
-        categoryVal = 'General';
+      const categoryVal = document.getElementById('taskCategorySelect').value.trim();
+      const priorityVal = document.getElementById('taskPriority').value.trim();
+
+      const errors = [];
+      if (!categoryVal) errors.push('Please choose a category.');
+      if (!priorityVal) errors.push('Please choose a priority.');
+
+      if (errors.length > 0) {
+        renderCreateTaskValidation(errors, !categoryVal, !priorityVal);
+        return;
       }
 
-      let priorityVal = document.getElementById('taskPriority').value;
-      if (!priorityVal) {
-        priorityVal = 'amber';
-      }
+      renderCreateTaskValidation([], false, false);
 
-      await fetch('/api/tasks', {
+      const res = await fetch('/api/tasks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1147,6 +1537,11 @@
           details: document.getElementById('taskDetails').value.trim() || null
         })
       });
+
+      if (!res.ok) {
+        renderCreateTaskValidation(['Could not create directive. Check category, priority, and due date.'], !categoryVal, !priorityVal);
+        return;
+      }
 
       input.value = '';
       document.getElementById('taskDetails').value = '';
@@ -1178,9 +1573,29 @@
       const task = tasks.find(t => t.id === taskId);
       if (!task) return;
 
+      renderCategoryDropdowns();
+      const editSelect = document.getElementById('editCategory');
+      const taskCategory = (task.category || '').trim();
+      let selectedCategoryValue = '';
+
+      if (editSelect && taskCategory) {
+        const matchedOption = Array.from(editSelect.options || []).find(
+          opt => opt.value.toLowerCase() === taskCategory.toLowerCase()
+        );
+        if (matchedOption) {
+          selectedCategoryValue = matchedOption.value;
+        } else {
+          const orphanOpt = document.createElement('option');
+          orphanOpt.value = taskCategory;
+          orphanOpt.innerText = `${taskCategory} (archived)`;
+          editSelect.appendChild(orphanOpt);
+          selectedCategoryValue = taskCategory;
+        }
+      }
+
       document.getElementById('editTaskId').value = task.id;
       document.getElementById('editTitle').value = task.title || '';
-      document.getElementById('editCategory').value = task.category || '';
+      if (editSelect) editSelect.value = selectedCategoryValue;
       document.getElementById('editPriority').value = task.priority || 'amber';
       document.getElementById('editDue').value = task.due_date || '';
       document.getElementById('editDetails').value = task.details || '';
@@ -1315,22 +1730,32 @@
 
     // Keyboard support for Tab and Shift+Tab indentation inside Quill
     quill.keyboard.addBinding({ key: 'Tab' }, function(range) {
-      this.quill.formatLine(range.index, range.length, 'indent', '+1');
+      this.quill.formatLine(range.index, range.length, 'indent', '+1', Quill.sources.USER);
       return false;
     });
     quill.keyboard.addBinding({ key: 'Tab', shiftKey: true }, function(range) {
-      this.quill.formatLine(range.index, range.length, 'indent', '-1');
+      this.quill.formatLine(range.index, range.length, 'indent', '-1', Quill.sources.USER);
       return false;
     });
 
     let saveTimer;
+    let isInitializingNotes = false;
     async function initNotes() {
       const res = await fetch('/api/notes');
       const data = await res.json();
-      if (data.content) quill.root.innerHTML = data.content;
+      if (data.content) {
+        isInitializingNotes = true;
+        try {
+          quill.root.innerHTML = data.content;
+        } finally {
+          await Promise.resolve();
+          isInitializingNotes = false;
+        }
+      }
     }
 
-    quill.on('text-change', () => {
+    quill.on('text-change', (delta, oldDelta, source) => {
+      if (isInitializingNotes || source !== 'user') return;
       document.getElementById('saveStatus').innerText = 'Saving...';
       clearTimeout(saveTimer);
       saveTimer = setTimeout(async () => {
@@ -1381,9 +1806,52 @@
     });
 
     function escapeHtml(text) {
-      const div = document.createElement('div');
-      div.innerText = text;
-      return div.innerHTML;
+      if (text === null || text === undefined) return '';
+      return String(text)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function formatTaskDetailsHtml(detailsText) {
+      if (!detailsText) return '';
+      const str = String(detailsText);
+      const urlRegex = /https?:\/\/[^\s<>"']+/gi;
+      let result = '';
+      let lastIndex = 0;
+      let match;
+
+      while ((match = urlRegex.exec(str)) !== null) {
+        if (match.index > lastIndex) {
+          result += escapeHtml(str.slice(lastIndex, match.index));
+        }
+        let rawUrl = match[0];
+        let trailing = '';
+        while (rawUrl.length > 0 && /[.,;:!?)]$/.test(rawUrl)) {
+          const lastChar = rawUrl[rawUrl.length - 1];
+          if (lastChar === ')') {
+            const openCount = (rawUrl.match(/\(/g) || []).length;
+            const closeCount = (rawUrl.match(/\)/g) || []).length;
+            if (closeCount <= openCount) break;
+          }
+          trailing = lastChar + trailing;
+          rawUrl = rawUrl.slice(0, -1);
+        }
+        if (/^https?:\/\/\S+$/i.test(rawUrl)) {
+          const safeUrl = escapeHtml(rawUrl);
+          result += `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" class="text-blue-500 hover:underline">${safeUrl}</a>${escapeHtml(trailing)}`;
+        } else {
+          result += escapeHtml(match[0]);
+        }
+        lastIndex = urlRegex.lastIndex;
+      }
+
+      if (lastIndex < str.length) {
+        result += escapeHtml(str.slice(lastIndex));
+      }
+      return result;
     }
 
     // Sequential Boot

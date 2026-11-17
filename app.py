@@ -8,13 +8,20 @@ import aiosqlite
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from database import DB_FILE, init_db
+from database import (
+    BASE_DIR,
+    DB_FILE,
+    init_db,
+    normalize_due_date,
+    normalize_priority,
+    task_group_key,
+)
 
 def get_app_name() -> str:
     """Reads configured app display name from .config.env if present."""
-    config_file = os.path.join(os.path.dirname(__file__), ".config.env")
+    config_file = os.path.join(BASE_DIR, ".config.env")
     if os.path.exists(config_file):
         try:
             with open(config_file, "r", encoding="utf-8") as f:
@@ -31,15 +38,37 @@ async def lifespan(app: FastAPI):
     yield
 
 app = FastAPI(title=get_app_name(), lifespan=lifespan)
-templates = Jinja2Templates(directory="templates")
+templates = Jinja2Templates(directory=os.path.join(BASE_DIR, "templates"))
 
 # Schemas
 class TaskCreate(BaseModel):
     title: str = Field(..., min_length=1)
-    category: str = "General"
-    priority: str = "amber"
+    category: str = Field(...)
+    priority: str = Field(...)
     due_date: Optional[str] = None
     details: Optional[str] = None
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def validate_category(cls, v):
+        if v is None or not isinstance(v, str) or not v.strip():
+            raise ValueError("Please choose a category.")
+        return v.strip()
+
+    @field_validator("priority", mode="before")
+    @classmethod
+    def validate_priority(cls, v):
+        if v is None or not isinstance(v, str) or not v.strip():
+            raise ValueError("Please choose a priority.")
+        cleaned = v.strip().lower()
+        if cleaned not in ("red", "amber", "green"):
+            raise ValueError("Please choose a priority.")
+        return cleaned
+
+    @field_validator("due_date", mode="before")
+    @classmethod
+    def validate_due_date(cls, v):
+        return normalize_due_date(v)
 
 class TaskUpdate(BaseModel):
     title: Optional[str] = None
@@ -49,6 +78,11 @@ class TaskUpdate(BaseModel):
     due_date: Optional[str] = None
     details: Optional[str] = None
     sort_order: Optional[int] = None
+
+    @field_validator("due_date", mode="before")
+    @classmethod
+    def validate_due_date(cls, v):
+        return normalize_due_date(v)
 
 class TaskReorder(BaseModel):
     task_ids: List[str]
@@ -63,138 +97,179 @@ class AppNameUpdate(BaseModel):
 class NoteUpdate(BaseModel):
     content: str
 
-def calculate_directive_index(target_priority: str, target_due_date: Optional[str], active_tasks: list) -> int:
+def calculate_directive_index(
+    target_priority: Optional[str],
+    target_due_date: Optional[str],
+    active_tasks: list,
+    insert_at_bottom: Optional[bool] = None,
+) -> int:
     """
-    Determines slot index based on:
-    1. Priority Tier (Red -> Amber -> Green)
-    2. Dated tasks come before undated tasks within the same priority tier
-    3. Dated tasks are ordered chronologically (earliest date first)
-    4. Undated tasks slot immediately after dated tasks of that tier, above older undated tasks
+    Determines slot index within active_tasks based on:
+    1. Dated tasks precede undated tasks.
+    2. Dated tasks are ordered chronologically (earliest due_date first).
+    3. Within the same deadline (or undated), priority order is High (red) -> Medium (amber) -> Low (green).
+    4. Default intra-group insertion: bottom (FIFO) for dated tasks, top (LIFO) for undated tasks,
+       unless overridden via insert_at_bottom.
     """
-    target_p = target_priority.lower()
-    priority_order = {"red": 1, "amber": 2, "green": 3}
-    target_rank = priority_order.get(target_p, 2)
+    target_key = task_group_key(target_priority, target_due_date)
+    use_bottom = (target_key[0] == 0) if insert_at_bottom is None else insert_at_bottom
 
-    tier_indices = [
-        idx for idx, task in enumerate(active_tasks)
-        if priority_order.get(task["priority"].lower(), 2) == target_rank
+    matching_indices = [
+        idx
+        for idx, task in enumerate(active_tasks)
+        if task_group_key(task.get("priority"), task.get("due_date")) == target_key
     ]
+    if matching_indices:
+        return matching_indices[-1] + 1 if use_bottom else matching_indices[0]
 
-    if not tier_indices:
-        for idx, task in enumerate(active_tasks):
-            if priority_order.get(task["priority"].lower(), 2) > target_rank:
-                return idx
-        return len(active_tasks)
-
-    tier_start = tier_indices[0]
-    tier_end = tier_indices[-1] + 1
-
-    if target_due_date:
-        for idx in range(tier_start, tier_end):
-            curr_due = active_tasks[idx].get("due_date")
-            if not curr_due:
-                return idx
-            if curr_due > target_due_date:
-                return idx
-        return tier_end
-
-    for idx in range(tier_start, tier_end):
-        if not active_tasks[idx].get("due_date"):
+    for idx, task in enumerate(active_tasks):
+        if task_group_key(task.get("priority"), task.get("due_date")) > target_key:
             return idx
 
-    return tier_end
+    return len(active_tasks)
 
 
 @app.post("/api/tasks")
 async def add_task(payload: TaskCreate):
     task_id = str(uuid.uuid4())[:8]
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
-    p = (payload.priority or "amber").lower()
-    due = payload.due_date if payload.due_date else None
-    
+    p = normalize_priority(payload.priority)
+    due = payload.due_date
+
     async with aiosqlite.connect(DB_FILE) as db:
         db.row_factory = aiosqlite.Row
-        
-        cursor = await db.execute(
-            "SELECT id, priority, due_date FROM tasks WHERE status != 'completed' ORDER BY sort_order ASC, rowid ASC"
-        )
-        active_tasks = [dict(r) for r in await cursor.fetchall()]
-        
-        target_index = calculate_directive_index(p, due, active_tasks)
+        await db.execute("BEGIN IMMEDIATE;")
+        try:
+            cur_comp = await db.execute(
+                "SELECT id FROM tasks WHERE status = 'completed' ORDER BY sort_order ASC, rowid ASC"
+            )
+            completed_ids = [r["id"] for r in await cur_comp.fetchall()]
 
-        new_active_ids = [t["id"] for t in active_tasks]
-        new_active_ids.insert(target_index, task_id)
+            cur_act = await db.execute(
+                "SELECT id, priority, due_date FROM tasks WHERE status != 'completed' ORDER BY sort_order ASC, rowid ASC"
+            )
+            active_tasks = [dict(r) for r in await cur_act.fetchall()]
 
-        await db.execute("""
-            INSERT INTO tasks (id, title, category, priority, status, due_date, details, sort_order, created_at)
-            VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)
-        """, (task_id, payload.title, payload.category, payload.priority, due, payload.details, target_index, now))
+            target_index = calculate_directive_index(p, due, active_tasks)
 
-        for order_idx, t_id in enumerate(new_active_ids):
-            await db.execute("UPDATE tasks SET sort_order = ? WHERE id = ?", (order_idx, t_id))
+            new_active_ids = [t["id"] for t in active_tasks]
+            new_active_ids.insert(target_index, task_id)
 
-        await db.commit()
-        return {"id": task_id, "status": "created", "sort_order": target_index}
+            all_ids = completed_ids + new_active_ids
+            global_sort_order = len(completed_ids) + target_index
+
+            await db.execute(
+                """
+                INSERT INTO tasks (id, title, category, priority, status, due_date, details, sort_order, created_at)
+                VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+                """,
+                (task_id, payload.title, payload.category, p, due, payload.details, global_sort_order, now),
+            )
+
+            await db.executemany(
+                "UPDATE tasks SET sort_order = ? WHERE id = ?",
+                [(order_idx, t_id) for order_idx, t_id in enumerate(all_ids)],
+            )
+
+            await db.commit()
+            return {"id": task_id, "status": "created", "sort_order": global_sort_order}
+        except Exception:
+            await db.rollback()
+            raise
 
 
 @app.patch("/api/tasks/{task_id}")
 async def patch_task(task_id: str, payload: TaskUpdate):
     fields, values = [], []
     updates = payload.model_dump(exclude_unset=True)
+    if "priority" in updates:
+        updates["priority"] = normalize_priority(updates["priority"])
 
     async with aiosqlite.connect(DB_FILE) as db:
         db.row_factory = aiosqlite.Row
-        
-        cursor = await db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
-        current_task = await cursor.fetchone()
-        if not current_task:
-            raise HTTPException(status_code=404, detail="Task not found")
+        await db.execute("BEGIN IMMEDIATE;")
+        try:
+            cursor = await db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
+            current_task = await cursor.fetchone()
+            if not current_task:
+                raise HTTPException(status_code=404, detail="Task not found")
 
-        current_task = dict(current_task)
-        current_priority = current_task["priority"]
-        current_due = current_task.get("due_date")
-        current_status = current_task["status"]
+            current_task = dict(current_task)
+            current_priority = normalize_priority(current_task["priority"])
+            try:
+                current_due = normalize_due_date(current_task.get("due_date"))
+            except ValueError:
+                current_due = None
+            current_status = current_task["status"]
 
-        new_priority = updates.get("priority", current_priority)
-        new_due = updates.get("due_date", current_due)
+            new_priority = updates.get("priority", current_priority)
+            new_due = updates["due_date"] if "due_date" in updates else current_due
+            new_status = updates.get("status", current_status)
+            if new_status is None:
+                new_status = current_status
+                updates.pop("status", None)
 
-        priority_changed = "priority" in updates and updates["priority"].lower() != current_priority.lower()
-        date_changed = "due_date" in updates and updates["due_date"] != current_due
+            was_completed = current_status == "completed"
+            now_completed = new_status == "completed"
+            priority_changed = "priority" in updates and new_priority != current_priority
+            date_changed = "due_date" in updates and new_due != current_due
 
-        if (priority_changed or date_changed) and current_status != "completed":
-            cur_active = await db.execute(
-                "SELECT id, priority, due_date FROM tasks WHERE status != 'completed' AND id != ? ORDER BY sort_order ASC, rowid ASC",
-                (task_id,)
+            reindexing_needed = (
+                (not was_completed and now_completed)
+                or (was_completed and not now_completed)
+                or (not was_completed and not now_completed and (priority_changed or date_changed))
             )
-            other_active = [dict(r) for r in await cur_active.fetchall()]
-            
-            target_index = calculate_directive_index(new_priority, new_due, other_active)
-            
-            new_active_ids = [t["id"] for t in other_active]
-            new_active_ids.insert(target_index, task_id)
-            
-            for order_idx, t_id in enumerate(new_active_ids):
-                await db.execute("UPDATE tasks SET sort_order = ? WHERE id = ?", (order_idx, t_id))
 
-        for key, val in updates.items():
-            if key == "status":
-                fields.append("status = ?")
-                values.append(val)
-                if val == "completed":
-                    fields.append("completed_at = ?")
-                    values.append(datetime.now().strftime("%Y-%m-%d %H:%M"))
+            if reindexing_needed:
+                cur_comp = await db.execute(
+                    "SELECT id FROM tasks WHERE status = 'completed' AND id != ? ORDER BY sort_order ASC, rowid ASC",
+                    (task_id,),
+                )
+                other_completed_ids = [r["id"] for r in await cur_comp.fetchall()]
+
+                cur_act = await db.execute(
+                    "SELECT id, priority, due_date FROM tasks WHERE status != 'completed' AND id != ? ORDER BY sort_order ASC, rowid ASC",
+                    (task_id,),
+                )
+                other_active = [dict(r) for r in await cur_act.fetchall()]
+                other_active_ids = [t["id"] for t in other_active]
+
+                if not was_completed and now_completed:
+                    all_ids = [task_id] + other_completed_ids + other_active_ids
                 else:
-                    fields.append("completed_at = NULL")
-            elif key != "sort_order":
-                fields.append(f"{key} = ?")
-                values.append(val)
+                    target_index = calculate_directive_index(
+                        new_priority, new_due, other_active, insert_at_bottom=True
+                    )
+                    other_active_ids.insert(target_index, task_id)
+                    all_ids = other_completed_ids + other_active_ids
 
-        if fields:
-            values.append(task_id)
-            await db.execute(f"UPDATE tasks SET {', '.join(fields)} WHERE id = ?", values)
+                await db.executemany(
+                    "UPDATE tasks SET sort_order = ? WHERE id = ?",
+                    [(order_idx, t_id) for order_idx, t_id in enumerate(all_ids)],
+                )
 
-        await db.commit()
-        return {"status": "success"}
+            for key, val in updates.items():
+                if key == "status":
+                    fields.append("status = ?")
+                    values.append(val)
+                    if not was_completed and now_completed:
+                        fields.append("completed_at = ?")
+                        values.append(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                    elif was_completed and not now_completed:
+                        fields.append("completed_at = NULL")
+                elif key != "sort_order":
+                    fields.append(f"{key} = ?")
+                    values.append(val)
+
+            if fields:
+                values.append(task_id)
+                await db.execute(f"UPDATE tasks SET {', '.join(fields)} WHERE id = ?", values)
+
+            await db.commit()
+            return {"status": "success"}
+        except Exception:
+            await db.rollback()
+            raise
 
 @app.get("/", response_class=HTMLResponse)
 async def serve_dashboard(request: Request):
@@ -247,20 +322,81 @@ async def get_tasks():
 
 @app.post("/api/tasks/reorder")
 async def reorder_tasks(payload: TaskReorder):
+    submitted_ids = payload.task_ids
+
     async with aiosqlite.connect(DB_FILE) as db:
-        for index, t_id in enumerate(payload.task_ids):
-            await db.execute("UPDATE tasks SET sort_order = ? WHERE id = ?", (index, t_id))
-        await db.commit()
-    return {"status": "reordered"}
+        db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE;")
+        try:
+            cursor = await db.execute(
+                "SELECT id, status, priority, due_date FROM tasks ORDER BY sort_order ASC, rowid ASC"
+            )
+            existing_rows = [dict(r) for r in await cursor.fetchall()]
+            task_map = {r["id"]: r for r in existing_rows}
+
+            if len(submitted_ids) != len(existing_rows) or set(submitted_ids) != set(task_map.keys()):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or stale task list: IDs must match all existing tasks exactly once.",
+                )
+
+            expected_completed_ids = [r["id"] for r in existing_rows if r["status"] == "completed"]
+            completed_count = len(expected_completed_ids)
+            if submitted_ids[:completed_count] != expected_completed_ids:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Completed tasks must remain at the top in their existing order.",
+                )
+
+            submitted_active_keys = [
+                task_group_key(task_map[tid]["priority"], task_map[tid].get("due_date"))
+                for tid in submitted_ids[completed_count:]
+            ]
+            expected_active_keys = sorted(
+                task_group_key(r["priority"], r.get("due_date"))
+                for r in existing_rows
+                if r["status"] != "completed"
+            )
+            if submitted_active_keys != expected_active_keys:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Reordering is only permitted within the same deadline and priority group.",
+                )
+
+            await db.executemany(
+                "UPDATE tasks SET sort_order = ? WHERE id = ?",
+                [(index, t_id) for index, t_id in enumerate(submitted_ids)],
+            )
+            await db.commit()
+            return {"status": "reordered"}
+        except Exception:
+            await db.rollback()
+            raise
+
+async def _reindex_remaining_tasks(db: aiosqlite.Connection) -> None:
+    """Re-indexes remaining tasks contiguously from 0 to N-1 preserving relative order."""
+    cur_rem = await db.execute("SELECT id FROM tasks ORDER BY sort_order ASC, rowid ASC")
+    remaining_ids = [r["id"] for r in await cur_rem.fetchall()]
+    await db.executemany(
+        "UPDATE tasks SET sort_order = ? WHERE id = ?",
+        [(idx, t_id) for idx, t_id in enumerate(remaining_ids)],
+    )
 
 @app.delete("/api/tasks/{task_id}")
 async def delete_task(task_id: str):
     async with aiosqlite.connect(DB_FILE) as db:
-        cursor = await db.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
-        await db.commit()
-        if cursor.rowcount == 0:
-            raise HTTPException(status_code=404, detail="Task not found")
-        return {"status": "deleted"}
+        db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE;")
+        try:
+            cursor = await db.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            if cursor.rowcount == 0:
+                raise HTTPException(status_code=404, detail="Task not found")
+            await _reindex_remaining_tasks(db)
+            await db.commit()
+            return {"status": "deleted"}
+        except Exception:
+            await db.rollback()
+            raise
 
 # End of Day Workflow Endpoints
 @app.get("/api/eod-summary")
@@ -285,15 +421,23 @@ async def get_eod_summary():
 @app.post("/api/purge-completed")
 async def purge_completed_tasks():
     async with aiosqlite.connect(DB_FILE) as db:
-        cursor = await db.execute("DELETE FROM tasks WHERE status = 'completed'")
-        deleted_count = cursor.rowcount
-        await db.commit()
-        return {"status": "purged", "count": deleted_count}
+        db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE;")
+        try:
+            cursor = await db.execute("DELETE FROM tasks WHERE status = 'completed'")
+            deleted_count = cursor.rowcount
+            if deleted_count > 0:
+                await _reindex_remaining_tasks(db)
+            await db.commit()
+            return {"status": "purged", "count": deleted_count}
+        except Exception:
+            await db.rollback()
+            raise
 
 @app.post("/api/settings/name")
 async def update_app_name(payload: AppNameUpdate):
     clean_name = payload.name.strip()
-    config_file = os.path.join(os.path.dirname(__file__), ".config.env")
+    config_file = os.path.join(BASE_DIR, ".config.env")
     try:
         with open(config_file, "w", encoding="utf-8") as f:
             f.write(f'APP_DISPLAY_NAME="{clean_name}"\n')

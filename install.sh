@@ -77,7 +77,6 @@ cat <<EOF > "$PLIST_PATH"
 </plist>
 EOF
 
-launchctl load "$PLIST_PATH"
 launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH" 2>/dev/null || launchctl load "$PLIST_PATH"
 
 echo ""

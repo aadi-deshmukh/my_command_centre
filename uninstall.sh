@@ -16,8 +16,11 @@ launchctl bootout "gui/$(id -u)/${PLIST_LABEL}" 2>/dev/null || true
 launchctl unload "$PLIST_PATH" 2>/dev/null || true
 rm -f "$PLIST_PATH"
 
-# 2. Terminate any remaining process listening on port 8000
-kill -9 $(lsof -t -i:8000) 2>/dev/null || true
+# 2. Terminate any remaining process listening on TCP port 8000
+LISTENER_PIDS="$(lsof -nP -t -iTCP:8000 -sTCP:LISTEN 2>/dev/null || true)"
+if [ -n "$LISTENER_PIDS" ]; then
+    kill -9 $LISTENER_PIDS 2>/dev/null || true
+fi
 
 echo "Background service completely stopped and unregistered."
 echo ""
