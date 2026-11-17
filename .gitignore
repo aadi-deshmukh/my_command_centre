@@ -9,14 +9,24 @@ __pycache__/
 
 # Personal User Data & Configuration
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 *.sqlite3
+*.sqlite3-*
 .config.env
 
 # System & background service logs
 *.log
 
-# macOS metadata
+# OS metadata
 .DS_Store
+Thumbs.db
+Desktop.ini
+
+# IDE configuration
+.vscode/
+.idea/
 
 # Local daemon plists
 *.plist
