@@ -10,31 +10,32 @@ from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field, field_validator
 
+import database
 from database import (
     BASE_DIR,
     DB_FILE,
     init_db,
     normalize_due_date,
     normalize_priority,
+    parse_config_app_name,
     task_group_key,
+    write_config_app_name_atomic,
 )
 
 def get_app_name() -> str:
-    """Reads configured app display name from .config.env if present."""
-    config_file = os.path.join(BASE_DIR, ".config.env")
-    if os.path.exists(config_file):
-        try:
-            with open(config_file, "r", encoding="utf-8") as f:
-                for line in f:
-                    if line.startswith("APP_DISPLAY_NAME="):
-                        return line.strip().split("=", 1)[1].strip('"\'')
-        except Exception:
-            pass
+    """Reads configured app display name from DATA_DIR/.config.env first, falling back to legacy BASE_DIR/.config.env."""
+    if os.path.exists(database.CONFIG_FILE):
+        name = parse_config_app_name(database.CONFIG_FILE)
+        return name.strip() if name and name.strip() else "My Command Centre"
+    if os.path.exists(database.LEGACY_CONFIG_FILE):
+        name = parse_config_app_name(database.LEGACY_CONFIG_FILE)
+        return name.strip() if name and name.strip() else "My Command Centre"
     return "My Command Centre"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    app.title = get_app_name()
     yield
 
 app = FastAPI(title=get_app_name(), lifespan=lifespan)
@@ -136,7 +137,7 @@ async def add_task(payload: TaskCreate):
     p = normalize_priority(payload.priority)
     due = payload.due_date
 
-    async with aiosqlite.connect(DB_FILE) as db:
+    async with aiosqlite.connect(database.DB_FILE) as db:
         db.row_factory = aiosqlite.Row
         await db.execute("BEGIN IMMEDIATE;")
         try:
@@ -185,7 +186,7 @@ async def patch_task(task_id: str, payload: TaskUpdate):
     if "priority" in updates:
         updates["priority"] = normalize_priority(updates["priority"])
 
-    async with aiosqlite.connect(DB_FILE) as db:
+    async with aiosqlite.connect(database.DB_FILE) as db:
         db.row_factory = aiosqlite.Row
         await db.execute("BEGIN IMMEDIATE;")
         try:
@@ -283,7 +284,7 @@ async def serve_dashboard(request: Request):
 # Categories Endpoints
 @app.get("/api/categories")
 async def get_categories():
-    async with aiosqlite.connect(DB_FILE) as db:
+    async with aiosqlite.connect(database.DB_FILE) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM categories ORDER BY name ASC") as cursor:
             rows = await cursor.fetchall()
@@ -293,7 +294,7 @@ async def get_categories():
 async def create_category(payload: CategoryCreate):
     cat_id = str(uuid.uuid4())[:8]
     clean_name = payload.name.strip()
-    async with aiosqlite.connect(DB_FILE) as db:
+    async with aiosqlite.connect(database.DB_FILE) as db:
         try:
             await db.execute("INSERT INTO categories (id, name, color) VALUES (?, ?, ?)", (cat_id, clean_name, payload.color))
             await db.commit()
@@ -303,7 +304,7 @@ async def create_category(payload: CategoryCreate):
 
 @app.delete("/api/categories/{cat_id}")
 async def delete_category(cat_id: str):
-    async with aiosqlite.connect(DB_FILE) as db:
+    async with aiosqlite.connect(database.DB_FILE) as db:
         cursor = await db.execute("DELETE FROM categories WHERE id = ?", (cat_id,))
         await db.commit()
         if cursor.rowcount == 0:
@@ -313,7 +314,7 @@ async def delete_category(cat_id: str):
 # Tasks Endpoints
 @app.get("/api/tasks")
 async def get_tasks():
-    async with aiosqlite.connect(DB_FILE) as db:
+    async with aiosqlite.connect(database.DB_FILE) as db:
         db.row_factory = aiosqlite.Row
         query = "SELECT * FROM tasks ORDER BY sort_order ASC, rowid ASC"
         async with db.execute(query) as cursor:
@@ -324,7 +325,7 @@ async def get_tasks():
 async def reorder_tasks(payload: TaskReorder):
     submitted_ids = payload.task_ids
 
-    async with aiosqlite.connect(DB_FILE) as db:
+    async with aiosqlite.connect(database.DB_FILE) as db:
         db.row_factory = aiosqlite.Row
         await db.execute("BEGIN IMMEDIATE;")
         try:
@@ -384,7 +385,7 @@ async def _reindex_remaining_tasks(db: aiosqlite.Connection) -> None:
 
 @app.delete("/api/tasks/{task_id}")
 async def delete_task(task_id: str):
-    async with aiosqlite.connect(DB_FILE) as db:
+    async with aiosqlite.connect(database.DB_FILE) as db:
         db.row_factory = aiosqlite.Row
         await db.execute("BEGIN IMMEDIATE;")
         try:
@@ -401,7 +402,7 @@ async def delete_task(task_id: str):
 # End of Day Workflow Endpoints
 @app.get("/api/eod-summary")
 async def get_eod_summary():
-    async with aiosqlite.connect(DB_FILE) as db:
+    async with aiosqlite.connect(database.DB_FILE) as db:
         db.row_factory = aiosqlite.Row
 
         async with db.execute("SELECT * FROM tasks WHERE status = 'completed' ORDER BY sort_order ASC") as cur:
@@ -420,7 +421,7 @@ async def get_eod_summary():
 
 @app.post("/api/purge-completed")
 async def purge_completed_tasks():
-    async with aiosqlite.connect(DB_FILE) as db:
+    async with aiosqlite.connect(database.DB_FILE) as db:
         db.row_factory = aiosqlite.Row
         await db.execute("BEGIN IMMEDIATE;")
         try:
@@ -436,19 +437,19 @@ async def purge_completed_tasks():
 
 @app.post("/api/settings/name")
 async def update_app_name(payload: AppNameUpdate):
-    clean_name = payload.name.strip()
-    config_file = os.path.join(BASE_DIR, ".config.env")
     try:
-        with open(config_file, "w", encoding="utf-8") as f:
-            f.write(f'APP_DISPLAY_NAME="{clean_name}"\n')
+        clean_name = write_config_app_name_atomic(payload.name)
+        app.title = clean_name
         return {"status": "success", "app_name": clean_name}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 # Scratchpad Endpoints
 @app.get("/api/notes")
 async def get_notes():
-    async with aiosqlite.connect(DB_FILE) as db:
+    async with aiosqlite.connect(database.DB_FILE) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT content, updated_at FROM notes WHERE id = 'default'") as cur:
             row = await cur.fetchone()
@@ -457,7 +458,7 @@ async def get_notes():
 @app.put("/api/notes")
 async def save_notes(payload: NoteUpdate):
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    async with aiosqlite.connect(DB_FILE) as db:
+    async with aiosqlite.connect(database.DB_FILE) as db:
         await db.execute("UPDATE notes SET content = ?, updated_at = ? WHERE id = 'default'", (payload.content, now))
         await db.commit()
         return {"status": "saved", "updated_at": now}
