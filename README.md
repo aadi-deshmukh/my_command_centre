@@ -48,7 +48,7 @@ My Command Centre combines a priority-tiered directive list with an autosaving r
 Download and extract the source archive to a permanent folder of your choice, or clone the repository:
 
 ```bash
-git clone https://github.com/GoldStar777/my_command_centre.git
+git clone https://github.com/aadi-deshmukh/my_command_centre.git
 cd my_command_centre
 ```
 
